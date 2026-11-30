@@ -48,22 +48,11 @@ threshold, formats = zxingcpp.BarcodeFormat.DataMatrix))
 color = cv.cvtColor(img, cv.COLOR_GRAY2BGR)
 #convert the grayscale image back to color to draw the red boxes
 
-####################################################################################
-
-options = [6, 12, 24, 96, 384, 1536]
-ER = len(results)
-expected_result = min(options, key=lambda o: abs(o - ER))
-print(expected_result)
-#out of SBS formatted options round up to nearest
-
 ###################################################################################
 #find position of each code
 
 codes = []
 #list to store (x, y, text) for each code
-
-coordinates = []
-#list to store just x and y
 
 for r in results:
 
@@ -83,9 +72,6 @@ for r in results:
     codes.append((cx, cy, r.text))
     #saves the position and text together
 
-    #coordinates.append((cx, cy))
-    #save just coordinates
-
 cv.imwrite("Found_Codes.png", color)
 #makes new file called "Found_Codes"
 
@@ -95,43 +81,92 @@ cv.imwrite("Found_Codes.png", color)
 #coordinate_list = (sorted(coordinates))
 #sorts coordinates array by smallest x first
 
+########################################################################
+#sort codes into rows, then find missing codes
+
+item = sorted(codes, key=lambda i: i[1])
+#sort once, smallest y coordinate first
+
+grid = []
+#list of rows, each row is a list of codes
+
 x = 0
-#counting variable for miny[x]
+#position marker for item[x]
 
 rows = 0
-#counting columns
+#row counter
 
-for i in codes:
+while x < len(item):
     rows += 1
-    #add one to column count
+    #add one to row count
 
-    miny = sorted(([i[1] for i in codes]))
-    #sort miny for smallest y coordinate first
+    gap = item[x][1] + 100
+    #anything with y up to this value is in the same row
 
-    if x >= len(miny):
-        break
-        #break if x is greater than miny list
+    row = []
+    #codes in this row
 
-    gap = miny[x] + (len(results) / 2) + 50
-    #adjust as needed gap for what is in the same row
+    while x < len(item) and item[x][1] <= gap:
+        row.append(item[x])
+        x += 1
+        #move to next item
 
-    while x < len(miny) and miny[x] <= gap:
-        #loop while x is within range of miny
+    row.sort(key=lambda i: i[0])
+    #sort this row left to right by x
 
-        print("miny:", miny[x], "gap:", gap)
-        #print miny and gap
-
-        x+=1
-        #increase x
+    grid.append(row)
+    #save the finished row
 
     print("row:", rows)
+    for c in row:
+        print(f"  X: {c[0]} Y: {c[1]} text: {c[2]}")
+    #print each code in reading order
 
-print("total rows:", rows - 1)
-print("total columns:", expected_result / (rows - 1))
+
+ref = max(grid, key=len)
+#the row with the most codes, used as the "full" row
+
+col_x = [c[0] for c in ref]
+#the x position of each column
+
+tolerance = 100
+#how far a code's x can be from a column and still count
+
+for n, r in enumerate(grid, 1):
+    #n is the row number, r is that row's list of codes
+
+    for col, cx in enumerate(col_x, 1):
+        #col is the column number (1 = leftmost), cx is that column's x
+
+        found = any(abs(c[0] - cx) <= tolerance for c in r)
+        #True if some code in this row is near that column
+
+        if not found:
+            print(f"\nMissing code!\nrow:{n} column:{col}")
+
+text_grid = []
+#list of rows, each row is a list of decoded text
+
+for r in grid:
+    text_row = []
+    #decoded text for this row
+
+    for cx in col_x:
+        match = [c for c in r if abs(c[0] - cx) <= tolerance]
+        #codes in this row near this column
+
+        if match:
+            text_row.append(match[0][2])
+            #the decoded text
+        else:
+            text_row.append(np.nan)
+            #NaN for a missing code
+
+    text_grid.append(text_row)
 
 ########################################################################
 
-print("Found:", len(results))
+print("\nFound:", len(results))
 #Counts the items in the list and returns the amount and saves as results
 
 #if __name__ == "__main__":
