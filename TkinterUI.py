@@ -7,12 +7,13 @@ Every photo is scanned in the background, so the window never freezes.
 Click a well on the rack map to type or hand-scan a code that could not be read.
 """
 import datetime
+import json
 import os
 import queue
 import threading
 
 import customtkinter as ctk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from PIL import Image
 import cv2 as cv
 
@@ -67,6 +68,102 @@ else:
         pass
 
 
+SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".dm_scanner.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+    except OSError:
+        pass
+
+
+class WellDialog(ctk.CTkToplevel):
+    """
+    Close-up of one well with a box to type or hand-scan its code.
+    Enter saves, Esc cancels. A handheld scanner types the code and presses
+    Enter by itself, so fixing a well is: look, scan, done.
+    value afterwards: None = cancelled, "" = mark empty, else the code.
+    """
+
+    def __init__(self, master, res, well, fonts, step_text=""):
+        super().__init__(master)
+        self.value = None
+        self.title(f"Well {well.label}")
+        self.configure(fg_color=PANEL)
+        self.resizable(False, False)
+        self.transient(master)
+        f, f_small, f_h, f_mono = fonts
+
+        pil = Image.fromarray(dm.well_crop(res, well, 300))
+        self._img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(300, 300))
+        ctk.CTkLabel(self, image=self._img, text="").pack(padx=20, pady=(20, 10))
+
+        fill, _ = STATUS_COLOR[well.status]
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=20)
+        ctk.CTkLabel(head, text=well.label, font=ctk.CTkFont(FONT, 20, "bold"),
+                     text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(head, text=f"  ●  {STATUS_NAME[well.status]}", font=f,
+                     text_color=fill).pack(side="left")
+        if step_text:
+            ctk.CTkLabel(head, text=step_text, font=f_small,
+                         text_color=MUTED).pack(side="right")
+
+        self.entry = ctk.CTkEntry(self, width=300, height=40, font=f_mono,
+                                  placeholder_text="Scan or type the code",
+                                  fg_color=PANEL_2, border_color=BORDER,
+                                  text_color=TEXT)
+        self.entry.pack(padx=20, pady=(12, 4))
+        if well.text:
+            self.entry.insert(0, well.text)
+        ctk.CTkLabel(self, text="Enter saves  ·  Esc cancels", font=f_small,
+                     text_color=MUTED).pack()
+
+        btns = ctk.CTkFrame(self, fg_color="transparent")
+        btns.pack(fill="x", padx=20, pady=(12, 20))
+        ctk.CTkButton(btns, text="Mark empty", width=96, height=36, font=f,
+                      fg_color=PANEL_2, hover_color=BORDER, text_color=TEXT,
+                      command=lambda: self._finish("")).pack(side="left")
+        ctk.CTkButton(btns, text="Save", width=96, height=36, font=f_h,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=self._save).pack(side="right")
+        ctk.CTkButton(btns, text="Cancel", width=80, height=36, font=f,
+                      fg_color="transparent", hover_color=PANEL_2,
+                      text_color=MUTED, command=self.destroy).pack(side="right",
+                                                                   padx=8)
+        self.bind("<Return>", lambda e: self._save())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.after(80, self._grab)
+
+    def _grab(self):
+        try:
+            self.lift()
+            self.grab_set()
+            self.entry.focus_force()
+            self.entry.select_range(0, "end")
+        except Exception:   # window not viewable yet on some systems
+            self.after(80, self._grab)
+
+    def _save(self):
+        text = self.entry.get().strip()
+        if text:
+            self._finish(text)
+
+    def _finish(self, value):
+        self.value = value
+        self.destroy()
+
+
 class ScanItem:
     def __init__(self, path):
         self.path = path
@@ -86,6 +183,7 @@ class App:
         root.minsize(1100, 700)
         root.configure(fg_color=BG)
 
+        self.settings = load_settings()
         self.items = []
         self.current = None
         self.events = queue.Queue()
@@ -106,9 +204,11 @@ class App:
         root.grid_rowconfigure(0, weight=1)
         self._build_sidebar()
         self._build_main()
-        self._build_tiles("96")
+        self._build_tiles(self._layout_key())
 
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Control-o>", lambda e: self.browse())
+        root.bind("<Control-f>", lambda e: self.find_entry.focus_set())
         root.bind("<Control-s>", lambda e: self.export_current())
         if HAS_DND:
             root.drop_target_register(DND_FILES)
@@ -152,7 +252,8 @@ class App:
 
         # settings
         self._section(sb, "Rack format")
-        self.layout_var = ctk.StringVar(value=LAYOUT_NAMES["96"])
+        self.layout_var = ctk.StringVar(
+            value=LAYOUT_NAMES.get(self.settings.get("layout"), LAYOUT_NAMES["96"]))
         ctk.CTkOptionMenu(sb, values=list(LAYOUT_NAMES.values()),
                           variable=self.layout_var, font=self.f, dropdown_font=self.f,
                           fg_color=PANEL_2, button_color=PANEL_2,
@@ -160,14 +261,17 @@ class App:
                           command=lambda v: self._on_layout()).pack(fill="x", padx=18)
 
         self._section(sb, "Orientation")
-        self.orient_var = ctk.StringVar(value="A1 top-left")
+        self.orient_var = ctk.StringVar(
+            value=self.settings.get("orientation", "A1 top-left"))
         ctk.CTkSegmentedButton(sb, values=["A1 top-left", "Rotated 180°"],
                                variable=self.orient_var, font=self.f,
                                selected_color=ACCENT, selected_hover_color=ACCENT_HOVER
                                ).pack(fill="x", padx=18)
 
         self._section(sb, "Accuracy vs speed")
-        self.speed_var = ctk.StringVar(value="Balanced")
+        speed = self.settings.get("speed", "Balanced")
+        self.speed_var = ctk.StringVar(
+            value=speed if speed in dm.SPEED_PRESETS else "Balanced")
         ctk.CTkSegmentedButton(sb, values=list(dm.SPEED_PRESETS), font=self.f,
                                variable=self.speed_var, selected_color=ACCENT,
                                selected_hover_color=ACCENT_HOVER).pack(fill="x", padx=18)
@@ -262,6 +366,25 @@ class App:
         self.tab_photo = self.tabs.add("Photo")
         self.tab_table = self.tabs.add("Table")
 
+        tools = ctk.CTkFrame(self.tab_map, fg_color="transparent")
+        tools.pack(fill="x", padx=6, pady=(4, 0))
+        self.find_entry = ctk.CTkEntry(tools, width=240, height=32, font=self.f,
+                                       placeholder_text="Find a code  (Ctrl+F)",
+                                       fg_color=PANEL_2, border_color=BORDER,
+                                       text_color=TEXT)
+        self.find_entry.pack(side="left")
+        self.find_entry.bind("<KeyRelease>", lambda e: self.find_code())
+        self.find_entry.bind("<Escape>", lambda e: self._clear_find())
+        self.find_result = ctk.CTkLabel(tools, text="", font=self.f_small,
+                                        text_color=MUTED)
+        self.find_result.pack(side="left", padx=10)
+        self.fix_btn = ctk.CTkButton(tools, text="Fix unresolved", width=140,
+                                     height=32, font=self.f_h,
+                                     fg_color=STATUS_COLOR[dm.NOREAD][0],
+                                     hover_color="#b83a3a",
+                                     command=self.fix_unresolved)
+        self.highlight = None
+
         self.map_frame = ctk.CTkFrame(self.tab_map, fg_color="transparent")
         self.map_frame.pack(fill="both", expand=True, padx=6, pady=6)
         self.detail = ctk.CTkLabel(self.tab_map, text="Click a well to type or "
@@ -284,7 +407,7 @@ class App:
         bar.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         ctk.CTkLabel(bar, text="CSV layout", font=self.f_small,
                      text_color=MUTED).pack(side="left", padx=(2, 8))
-        self.csv_var = ctk.StringVar(value="Grid")
+        self.csv_var = ctk.StringVar(value=self.settings.get("csv", "Grid"))
         ctk.CTkSegmentedButton(bar, values=["Grid", "List A1→A12", "List A1→H1"],
                                variable=self.csv_var, font=self.f,
                                selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
@@ -561,6 +684,13 @@ class App:
                                                  text_color=fg)
         self._fill_table()
         self._update_row(self.current)
+        n = len(dm.unresolved(res))
+        if n:
+            self.fix_btn.configure(text=f"Fix {n} unresolved")
+            self.fix_btn.pack(side="right")
+        else:
+            self.fix_btn.pack_forget()
+        self.find_code()
 
     def _hover(self, r, c):
         if not self.current or not self.current.result:
@@ -607,21 +737,73 @@ class App:
         self.photo_label.configure(image=self.photo_ctk, text="")
 
     # ============================================================ manual edit
-    def edit_well(self, r, c):
+    def _fonts(self):
+        return (self.f, self.f_small, self.f_h, self.f_mono)
+
+    def edit_well(self, r, c, step_text=""):
+        """Open the close-up for one well. Returns True if it was changed."""
         if not self.current or not self.current.result:
-            return
-        w = self.current.result.well(r, c)
-        dlg = ctk.CTkInputDialog(
-            title=f"Well {w.label}",
-            text=f"Type or hand-scan the code for {w.label}.\n"
-                 f"Current: {w.text or '—'}\nLeave blank to mark it empty.")
-        val = dlg.get_input()
-        if val is None:          # cancelled
-            return
-        dm.set_manual(self.current.result, r, c, val)
+            return False
+        res = self.current.result
+        w = res.well(r, c)
+        dlg = WellDialog(self.root, res, w, self._fonts(), step_text)
+        self.root.wait_window(dlg)
+        if dlg.value is None:          # cancelled
+            return False
+        dm.set_manual(res, r, c, dlg.value)
         self._refresh_result()
         self._show_photo()
         self._hover(r, c)
+        return True
+
+    def fix_unresolved(self):
+        """Walk through every no-read / duplicate / check well in order."""
+        if not self.current or not self.current.result:
+            return
+        todo = dm.unresolved(self.current.result)
+        for i, w in enumerate(todo, 1):
+            if not self.edit_well(w.row, w.col, step_text=f"{i} of {len(todo)}"):
+                break                  # cancelled: stop the walk-through
+        left = len(dm.unresolved(self.current.result))
+        self.prog_text.configure(text="All wells resolved" if not left
+                                 else f"{left} well(s) still unresolved")
+
+    # ============================================================ find
+    def find_code(self):
+        q = self.find_entry.get().strip().upper()
+        if self.highlight is not None and self.highlight in self.tiles:
+            self.tiles[self.highlight].configure(border_width=0)
+        self.highlight = None
+        if not q or not self.current or not self.current.result:
+            self.find_result.configure(text="")
+            return
+        hits = [w for w in self.current.result.wells
+                if w.text and q in w.text.upper()]
+        if not hits:
+            self.find_result.configure(text="Not in this rack",
+                                       text_color=STATUS_COLOR[dm.NOREAD][0])
+            return
+        exact = [w for w in hits if w.text.upper() == q]
+        w = (exact or hits)[0]
+        self.highlight = (w.row, w.col)
+        self.tiles[self.highlight].configure(border_width=3, border_color=TEXT)
+        more = f"  (+{len(hits) - 1} more)" if len(hits) > 1 else ""
+        self.find_result.configure(text=f"{w.label}: {w.text}{more}",
+                                   text_color=TEXT)
+        self.tabs.set("Rack map")
+
+    def _clear_find(self):
+        self.find_entry.delete(0, "end")
+        self.find_code()
+
+    # ============================================================ settings
+    def on_close(self):
+        save_settings({"layout": self._layout_key(),
+                       "orientation": self.orient_var.get(),
+                       "speed": self.speed_var.get(),
+                       "csv": self.csv_var.get()})
+        self.cancel_flag.set()
+        self.root.destroy()
 
     # ============================================================ export
     def _default_name(self, it):
@@ -640,6 +822,15 @@ class App:
         if not it or not it.result:
             self.prog_text.configure(text="Nothing to export yet")
             return
+        todo = dm.unresolved(it.result)
+        if todo:
+            names = ", ".join(w.label for w in todo[:8]) + \
+                (" …" if len(todo) > 8 else "")
+            if not messagebox.askyesno(
+                    "Unresolved wells",
+                    f"{len(todo)} well(s) still need checking: {names}\n\n"
+                    "Export anyway?", parent=self.root):
+                return
         path = filedialog.asksaveasfilename(
             defaultextension=".csv", initialfile=self._default_name(it),
             initialdir=os.path.dirname(it.path), filetypes=[("CSV", "*.csv")])

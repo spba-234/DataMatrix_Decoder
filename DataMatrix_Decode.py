@@ -684,6 +684,23 @@ def revalidate(res: RackResult):
                 w.status = DUPLICATE
 
 
+def well_crop(res: RackResult, w: Well, size=320):
+    """Close-up of one well from the photo (RGB), for checking it by eye."""
+    half = int(res.pitch * 0.55) or 40
+    cx, cy = int(w.center[0]), int(w.center[1])
+    img = res.image
+    pad = cv.copyMakeBorder(img, half, half, half, half, cv.BORDER_CONSTANT,
+                            value=(20, 20, 20))
+    crop = pad[cy:cy + 2 * half, cx:cx + 2 * half]
+    crop = cv.resize(crop, (size, size), interpolation=cv.INTER_CUBIC)
+    return cv.cvtColor(crop, cv.COLOR_BGR2RGB)
+
+
+def unresolved(res: RackResult):
+    """Wells that need a person to look at them, in A1, A2, … order."""
+    return [w for w in res.wells if w.status in (NOREAD, DUPLICATE, CHECK)]
+
+
 # --------------------------------------------------------------------------
 # Drawing
 
