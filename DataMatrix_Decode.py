@@ -209,17 +209,14 @@ def _rack_barcode(gray):
 # --------------------------------------------------------------------------
 # Grid geometry
 
-def _autocorr_pitch(gray, rows, cols):
-    """Well pitch from the repeating pattern of the rack (gradient profiles)."""
+def _autocorr(gray, smooth):
+    """Normalised autocorrelation of the x and y edge profiles, summed."""
     g = gray.astype(np.float32)
     gx = np.abs(cv.Sobel(g, cv.CV_32F, 1, 0, ksize=3)).mean(axis=0)
     gy = np.abs(cv.Sobel(g, cv.CV_32F, 0, 1, ksize=3)).mean(axis=1)
-    h, w = gray.shape
-    guess = min(w / cols, h / rows)
-    lo, hi = int(guess * 0.5), int(guess * 1.15) + 1
 
     def ac(p):
-        p = p - cv.GaussianBlur(p.reshape(1, -1), (0, 0), sigmaX=guess).ravel()
+        p = p - cv.GaussianBlur(p.reshape(1, -1), (0, 0), sigmaX=smooth).ravel()
         p = p - p.mean()
         n = len(p)
         f = np.fft.rfft(p, 2 * n)
@@ -227,17 +224,75 @@ def _autocorr_pitch(gray, rows, cols):
         return a / (a[0] + 1e-9)
 
     ax, ay = ac(gx), ac(gy)
-    hi = min(hi, len(ax) - 1, len(ay) - 1)
-    score = ax[lo:hi] + ay[lo:hi]
-    lag = lo + int(np.argmax(score))
-    # parabolic refinement
-    if lo < lag < hi - 1:
-        s0, s1, s2 = (ax[lag - 1] + ay[lag - 1], ax[lag] + ay[lag],
-                      ax[lag + 1] + ay[lag + 1])
-        d = s0 - 2 * s1 + s2
-        if d < 0:
-            lag = lag + 0.5 * (s0 - s2) / d
-    return float(lag)
+    n = min(len(ax), len(ay))
+    return ax[:n] + ay[:n]
+
+
+def _peaks(score, lo, hi, k=4):
+    """Up to k local maxima of score in [lo, hi), best first, sub-pixel."""
+    hi = min(hi, len(score) - 1)
+    out = []
+    for i in range(max(lo, 1), hi):
+        if score[i] >= score[i - 1] and score[i] >= score[i + 1]:
+            s0, s1, s2 = score[i - 1], score[i], score[i + 1]
+            d = s0 - 2 * s1 + s2
+            off = 0.5 * (s0 - s2) / d if d < 0 else 0.0
+            out.append((float(s1), i + off))
+    out.sort(reverse=True)
+    return [p for _, p in out[:k]]
+
+
+def _estimate_pitch(gray, rows, cols, codes):
+    """
+    Well pitch (centre-to-centre distance) in pixels.
+    With codes: search between 1.8x and 5x the code size (tubes are always a
+    few code-widths apart), and pick the candidate that best explains the
+    distances between neighbouring codes. Without codes: guess from the
+    photo size, assuming the rack roughly fills it.
+    """
+    h, w = gray.shape
+    if codes:
+        side = float(np.median([(np.linalg.norm(q[0] - q[1]) +
+                                 np.linalg.norm(q[1] - q[2])) / 2
+                                for *_, q in codes]))
+        lo, hi = int(side * 1.8), int(side * 5.0) + 2
+        smooth = side * 2.5
+    else:
+        side = None
+        guess = min(w / cols, h / rows)
+        lo, hi = int(guess * 0.5), int(guess * 1.15) + 2
+        smooth = guess
+    cands = _peaks(_autocorr(gray, smooth), lo, hi) if lo < hi else []
+
+    # neighbour distances between codes (each code to its nearest one)
+    nn = []
+    if len(codes) >= 2:
+        pts = np.array([(c[0], c[1]) for c in codes])
+        d = np.linalg.norm(pts[None] - pts[:, None], axis=2)
+        np.fill_diagonal(d, np.inf)
+        nn = d.min(axis=1)
+        nn = nn[nn < 12 * (side or hi)]
+
+    def misfit(p):
+        if len(nn) == 0:
+            return 0.0
+        k = np.maximum(1, np.round(nn / p))
+        return float(np.mean(np.abs(nn / p - k)))
+
+    if len(nn):
+        # the shortest neighbour distance is often exactly one pitch
+        cands += [float(v) for v in nn if lo <= v <= hi]
+    if not cands:
+        return side * 2.6 if side else max(8.0, min(w / cols, h / rows))
+    # prefer the candidate that fits the code spacing; among equals, the
+    # autocorrelation order (strongest first) decides
+    best = min(range(len(cands)), key=lambda i: (round(misfit(cands[i]), 2), i))
+    p = cands[best]
+    if len(nn):   # refine with the neighbour distances that are 1 pitch
+        one = nn[np.abs(nn / p - 1) < 0.15]
+        if len(one) >= 2:
+            p = float(np.median(one))
+    return p
 
 
 def _fit_lattice(pts, pitch):
@@ -318,10 +373,11 @@ def _band_energy(gray, A, rows, cols, idx_range_c, idx_range_r):
 
     def cell_energy(c, r):
         x, y = np.array([1, c, r]) @ A
-        x0, x1 = int(x - half), int(x + half)
-        y0, y1 = int(y - half), int(y + half)
-        if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
-            return -1.0      # outside the photo
+        if not (0 <= x < w and 0 <= y < h):
+            return -1.0      # well centre is outside the photo
+        # clip to the photo: edge wells of a rack that fills the frame count
+        x0, x1 = max(0, int(x - half)), min(w, int(x + half))
+        y0, y1 = max(0, int(y - half)), min(h, int(y + half))
         return float(g[y0:y1, x0:x1].mean())
 
     cE = {c: np.mean([cell_energy(c, r) for r in idx_range_r]) for c in idx_range_c}
@@ -334,7 +390,7 @@ def _choose_offset(lo, hi, n, energy):
     best, best_s = lo, -1e18
     for o in range(hi - n + 1, lo + 1):
         s = sum(energy.get(k, -1.0) for k in range(o, o + n))
-        if s > best_s:
+        if s >= best_s:   # ties (cropped photo): codes start at row/col 1
             best, best_s = o, s
     return best
 
@@ -360,46 +416,50 @@ def _code_score(gray, cx, cy, pitch):
 
 def _variants(roi):
     """Image clean-ups to try on a hard well, cheapest / most likely first."""
+    """Yields (image, scale) pairs; scale maps back to the crop's pixels."""
     up = cv.resize(roi, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
-    yield up
-    yield _sharpen(up, 1.5, 3)
-    yield _sharpen(up, 3.0, 4)        # out-of-focus scans
+    yield up, 2
+    yield _sharpen(up, 1.5, 3), 2
+    yield _sharpen(up, 3.0, 4), 2        # out-of-focus scans
     clahe = cv.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(up)
-    yield clahe
+    yield clahe, 2
     _, otsu = cv.threshold(cv.GaussianBlur(clahe, (3, 3), 0), 0, 255,
                            cv.THRESH_BINARY + cv.THRESH_OTSU)
-    yield otsu
+    yield otsu, 2
     # dot-peened codes: join the dots so the modules become solid
     for k in (3, 5, 7):
         ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, (k, k))
-        yield cv.morphologyEx(otsu, cv.MORPH_CLOSE, ker)
-        yield cv.morphologyEx(otsu, cv.MORPH_OPEN, ker)
+        yield cv.morphologyEx(otsu, cv.MORPH_CLOSE, ker), 2
+        yield cv.morphologyEx(otsu, cv.MORPH_OPEN, ker), 2
     bs = max(11, (up.shape[0] // 6) | 1)
     yield cv.adaptiveThreshold(up, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-                               cv.THRESH_BINARY, bs, 2)
-    sharp = cv.addWeighted(up, 1.8, cv.GaussianBlur(up, (0, 0), 3), -0.8, 0)
-    yield sharp
+                               cv.THRESH_BINARY, bs, 2), 2
     for t in (90, 110, 130, 150, 170, 190):
-        yield cv.threshold(up, t, 255, cv.THRESH_BINARY)[1]
+        yield cv.threshold(up, t, 255, cv.THRESH_BINARY)[1], 2
     up3 = cv.resize(roi, None, fx=3, fy=3, interpolation=cv.INTER_LANCZOS4)
-    yield cv.medianBlur(up3, 3)
+    yield cv.medianBlur(up3, 3), 3
 
 
 def _retry_well(gray, cx, cy, pitch, deadline):
-    roi, _ = _crop(gray, cx, cy, pitch * 0.5)
+    roi, (x0, y0) = _crop(gray, cx, cy, pitch * 0.5)
     if roi.size == 0:
         return None
-    for img in _variants(roi):
+    for img, scale in _variants(roi):
         for opts in _retry_options():
             for inv in (False, True):
                 if time.perf_counter() > deadline:
                     return None
                 try:
-                    res = _zx_read(img, invert=inv, max_symbols=1, **opts)
+                    res = _zx_read(img, invert=inv, **opts)
                 except Exception:
                     res = []
                 for r in res:
-                    if r.text:
+                    if not r.text:
+                        continue
+                    # only accept a code that sits in THIS well, never a
+                    # neighbour's code peeking in at the edge of the crop
+                    qx, qy = (_quad(r) / scale).mean(axis=0)
+                    if np.hypot(x0 + qx - cx, y0 + qy - cy) < 0.3 * pitch:
                         return r.text
     return None
 
@@ -453,6 +513,12 @@ def decode_rack(source, layout="96", speed="Balanced", rotate180=False,
     img = load_image(source) if isinstance(source, str) else source
     if img.ndim == 2:
         img = cv.cvtColor(img, cv.COLOR_GRAY2BGR)
+    notes = []
+    if img.shape[0] > img.shape[1] * 1.15 and rows != cols:
+        # rack photographed sideways: turn it landscape so rows are rows
+        img = cv.rotate(img, cv.ROTATE_90_CLOCKWISE)
+        notes.append("Photo was portrait, so it was turned 90° clockwise. "
+                     "If A1 ends up in the wrong corner, use Rotated 180°.")
     gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
     res = RackResult(path=path, rows=rows, cols=cols, image=img)
 
@@ -461,12 +527,13 @@ def decode_rack(source, layout="96", speed="Balanced", rotate180=False,
     res.rack_id = _rack_barcode(gray)
 
     say(0.35, "Fitting the well grid…")
-    pitch = _autocorr_pitch(gray, rows, cols)
+    pitch = _estimate_pitch(gray, rows, cols, codes)
     if len(codes) == 0:
         res.wells = [Well(r, c) for r in range(rows) for c in range(cols)]
         res.pitch = pitch
-        res.message = ("No codes found. Check the photo is in focus and the rack "
-                       "is face-down on the scanner.")
+        notes.append("No codes found. Check the photo is in focus and the "
+                     "rack is face-down on the scanner.")
+        res.message = " ".join(notes)
         res.seconds = time.perf_counter() - t0
         return res
 
@@ -484,10 +551,15 @@ def decode_rack(source, layout="96", speed="Balanced", rotate180=False,
 
     cmin, cmax = int(idx[:, 0].min()), int(idx[:, 0].max())
     rmin, rmax = int(idx[:, 1].min()), int(idx[:, 1].max())
-    notes = []
     if cmax - cmin + 1 > cols or rmax - rmin + 1 > rows:
-        notes.append("Codes span more wells than the rack format; "
-                     "check the rack format setting.")
+        span_c, span_r = cmax - cmin + 1, rmax - rmin + 1
+        fits = [k for k, (r_, c_) in sorted(LAYOUTS.items(), key=lambda kv:
+                                            kv[1][0] * kv[1][1])
+                if c_ >= span_c and r_ >= span_r]
+        hint = f" This looks like a {fits[0]}-well rack." if fits else ""
+        notes.append(f"Codes span {span_r} × {span_c} wells, more than the "
+                     f"{rows} × {cols} rack format.{hint} Some codes were "
+                     "left out; check the Rack format setting.")
         cmax = min(cmax, cmin + cols - 1)
         rmax = min(rmax, rmin + rows - 1)
 
@@ -532,6 +604,9 @@ def decode_rack(source, layout="96", speed="Balanced", rotate180=False,
     for w in wells.values():
         if w.status == OK:
             continue
+        x, y = w.center
+        if not (0 <= x < gray.shape[1] and 0 <= y < gray.shape[0]):
+            continue        # well is outside the photo: nothing to read
         s = _code_score(gray, *w.center, pitch)
         if s >= thresh:
             w.status = NOREAD

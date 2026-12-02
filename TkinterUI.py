@@ -17,7 +17,7 @@ from PIL import Image
 import cv2 as cv
 
 import DataMatrix_Decode as dm
-from CSV import save_csv, to_text
+from CSV import rows_for, save_csv, to_text
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -72,6 +72,7 @@ class ScanItem:
         self.path = path
         self.name = os.path.basename(path)
         self.result = None          # dm.RackResult
+        self.opts = {}              # settings used for this scan
         self.state = "waiting"      # waiting / scanning / done / error
         self.error = ""
         self.row_button = None
@@ -173,7 +174,9 @@ class App:
         self.speed_hint = ctk.CTkLabel(sb, text="", font=self.f_small,
                                        text_color=MUTED, anchor="w")
         self.speed_hint.pack(fill="x", padx=18, pady=(2, 0))
-        self.speed_var.trace_add("write", lambda *a: self._speed_hint())
+        self.speed_var.trace_add("write", lambda *a: (self._speed_hint(),
+                                                       self._settings_changed()))
+        self.orient_var.trace_add("write", lambda *a: self._settings_changed())
         self._speed_hint()
 
         # scan buttons
@@ -334,6 +337,12 @@ class App:
     def _on_layout(self):
         if self.current is None or self.current.result is None:
             self._build_tiles(self._layout_key())
+        self._settings_changed()
+
+    def _settings_changed(self):
+        it = self.current
+        if it is not None and it.result is not None and it.opts != self._current_opts():
+            self.prog_text.configure(text="Settings changed: press Scan to apply")
 
     def _speed_hint(self):
         per, total = dm.SPEED_PRESETS[self.speed_var.get()]
@@ -406,6 +415,7 @@ class App:
 
     def clear_queue(self):
         if self.worker and self.worker.is_alive():
+            self.prog_text.configure(text="Stop the scan before clearing the list")
             return
         for it in self.items:
             it.row_button.destroy()
@@ -424,18 +434,24 @@ class App:
             self._update_row(it)
         self.start_worker(targets)
 
+    def _current_opts(self):
+        return dict(layout=self._layout_key(), speed=self.speed_var.get(),
+                    rotate180=self.orient_var.get() != "A1 top-left")
+
     def start_worker(self, items):
-        self.pending.extend(i for i in items if i not in self.pending)
+        opts = self._current_opts()
+        for it in items:
+            it.opts = opts          # settings at the moment it was queued
+            if it not in self.pending:
+                self.pending.append(it)
         if self.worker and self.worker.is_alive():
             return      # the running worker picks them up
         self.cancel_flag.clear()
-        opts = dict(layout=self._layout_key(), speed=self.speed_var.get(),
-                    rotate180=self.orient_var.get() != "A1 top-left")
-        self.worker = threading.Thread(target=self._work, args=(opts,), daemon=True)
+        self.worker = threading.Thread(target=self._work, daemon=True)
         self._set_busy(True)
         self.worker.start()
 
-    def _work(self, opts):
+    def _work(self):
         """Background thread: never touches widgets, only posts events."""
         while self.pending and not self.cancel_flag.is_set():
             it = self.pending.pop(0)
@@ -445,7 +461,8 @@ class App:
                 self.events.put(("progress", it, frac, text))
             try:
                 it.result = dm.decode_rack(it.path, progress=prog,
-                                           cancel=self.cancel_flag.is_set, **opts)
+                                           cancel=self.cancel_flag.is_set,
+                                           **it.opts)
                 self.events.put(("state", it, "done"))
             except Exception as e:  # keep going with the next photo
                 it.error = str(e)
@@ -498,7 +515,8 @@ class App:
         res = it.result if it else None
         if res is None:
             self.file_label.configure(text=it.name if it else "No photo selected")
-            self.msg_label.configure(text="")
+            self.msg_label.configure(
+                text=f"Could not scan: {it.error}" if it and it.state == "error" else "")
             for v in self.chips.values():
                 v.configure(text="–")
             self._build_tiles(self._layout_key())
@@ -563,9 +581,7 @@ class App:
     def _fill_table(self):
         self.table.delete("1.0", "end")
         if self.current and self.current.result:
-            txt = to_text(self.current.result, sep="  ", **self._csv_opts())
-            # pad columns so it lines up
-            rows = [r.split("  ") for r in txt.split("\n")]
+            rows = rows_for(self.current.result, **self._csv_opts())
             widths = [max(len(r[i]) for r in rows if i < len(r))
                       for i in range(max(len(r) for r in rows))]
             self.table.insert("end", "\n".join(
