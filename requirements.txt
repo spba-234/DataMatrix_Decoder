@@ -3,4 +3,4 @@ numpy
 opencv-python
 pillow
 tkinterdnd2
-zxing-cpp>=2.2
+zxing-cpp>=2.3

@@ -119,24 +119,29 @@ class RackResult:
 # --------------------------------------------------------------------------
 # zxing helpers
 
-def _zx_read(img, invert=False, pure=False, max_symbols=0):
+def _zx_read(img, invert=False, pure=False, max_symbols=0, **extra):
     """Read Data Matrix codes; copes with older/newer zxing-cpp versions."""
     if zxingcpp is None:
         raise RuntimeError("zxing-cpp is not installed (pip install zxing-cpp)")
     if invert:
         img = cv.bitwise_not(img)
     kw = dict(formats=zxingcpp.BarcodeFormat.DataMatrix, try_rotate=True,
-              try_downscale=True, is_pure=pure)
+              try_downscale=True, is_pure=pure, **extra)
     if max_symbols:
         kw["max_number_of_symbols"] = max_symbols
-    try:
-        return zxingcpp.read_barcodes(img, try_invert=False, **kw)
-    except TypeError:
-        kw.pop("max_number_of_symbols", None)
+    # newest options first; drop the ones an older zxing-cpp doesn't know
+    base = [kw,
+            {k: v for k, v in kw.items() if k != "max_number_of_symbols"},
+            {k: v for k, v in kw.items() if k not in extra and
+             k != "max_number_of_symbols"}]
+    attempts = [{"try_invert": False, **a} for a in base] + base + \
+        [{"formats": kw["formats"]}]
+    for a in attempts:
         try:
-            return zxingcpp.read_barcodes(img, **kw)
+            return zxingcpp.read_barcodes(img, **a)
         except TypeError:
-            return zxingcpp.read_barcodes(img, formats=kw["formats"])
+            continue
+    return []
 
 
 def _quad(r):
@@ -146,27 +151,50 @@ def _quad(r):
                      (p.bottom_left.x, p.bottom_left.y)], np.float32)
 
 
+def _sharpen(g, amount=1.5, sigma=2.0):
+    return cv.addWeighted(g, 1 + amount, cv.GaussianBlur(g, (0, 0), sigma), -amount, 0)
+
+
 def _full_pass(gray):
-    """Whole-photo pass, both polarities. Returns list of (cx, cy, text, quad)."""
+    """
+    Whole-photo passes, both polarities. The plain pass catches most codes;
+    sharpened / denoised / upscaled passes rescue soft focus and smudges.
+    All are cheap (tens of ms each). Returns list of (cx, cy, text, quad).
+    """
     found = []
-    for inv in (False, True):
-        for r in _zx_read(gray, invert=inv):
+
+    def add(results, scale):
+        for r in results:
             if not r.text:
                 continue
-            q = _quad(r)
+            q = _quad(r) / scale
             cx, cy = q.mean(axis=0)
             size = np.linalg.norm(q[0] - q[2])
-            # the same code seen by both passes -> keep one
+            # same code seen by an earlier pass -> keep one
             if any(t == r.text and np.hypot(cx - x, cy - y) < size
                    for x, y, t, _ in found):
                 continue
             found.append((float(cx), float(cy), r.text, q))
+
+    sharp = _sharpen(gray)
+    up = cv.resize(sharp, None, fx=1.5, fy=1.5, interpolation=cv.INTER_CUBIC) \
+        if max(gray.shape) < 3000 else None
+    passes = [(gray, 1.0, {}), (sharp, 1.0, {"try_denoise": True})]
+    if up is not None:
+        passes.append((up, 1.5, {"try_denoise": True}))
+    for img, scale, opts in passes:
+        for inv in (False, True):
+            add(_zx_read(img, invert=inv, **opts), scale)
     return found
 
 
 def _rack_barcode(gray):
     """Text of a linear (1D) barcode in the photo, e.g. the rack ID label."""
-    fmt = getattr(zxingcpp.BarcodeFormat, "LinearCodes", None)
+    fmt = None
+    for name in ("LinearCodes", "AllLinear"):   # name differs between versions
+        fmt = getattr(zxingcpp.BarcodeFormat, name, None)
+        if fmt is not None:
+            break
     if fmt is None:
         return None
     try:
@@ -334,6 +362,8 @@ def _variants(roi):
     """Image clean-ups to try on a hard well, cheapest / most likely first."""
     up = cv.resize(roi, None, fx=2, fy=2, interpolation=cv.INTER_CUBIC)
     yield up
+    yield _sharpen(up, 1.5, 3)
+    yield _sharpen(up, 3.0, 4)        # out-of-focus scans
     clahe = cv.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(up)
     yield clahe
     _, otsu = cv.threshold(cv.GaussianBlur(clahe, (3, 3), 0), 0, 255,
@@ -360,17 +390,30 @@ def _retry_well(gray, cx, cy, pitch, deadline):
     if roi.size == 0:
         return None
     for img in _variants(roi):
-        for inv in (False, True):
-            if time.perf_counter() > deadline:
-                return None
-            try:
-                res = _zx_read(img, invert=inv, max_symbols=1)
-            except Exception:
-                res = []
-            for r in res:
-                if r.text:
-                    return r.text
+        for opts in _retry_options():
+            for inv in (False, True):
+                if time.perf_counter() > deadline:
+                    return None
+                try:
+                    res = _zx_read(img, invert=inv, max_symbols=1, **opts)
+                except Exception:
+                    res = []
+                for r in res:
+                    if r.text:
+                        return r.text
     return None
+
+
+def _retry_options():
+    """zxing settings to try on a hard well. try_denoise rescues codes with
+    smudges or ink marks on them (needs zxing-cpp 2.3+; skipped if older)."""
+    opts = [{}]
+    if zxingcpp is not None:
+        opts.append({"try_denoise": True})
+        gh = getattr(getattr(zxingcpp, "Binarizer", None), "GlobalHistogram", None)
+        if gh is not None:
+            opts.append({"try_denoise": True, "binarizer": gh})
+    return opts
 
 
 def _signature(text):
@@ -422,7 +465,8 @@ def decode_rack(source, layout="96", speed="Balanced", rotate180=False,
     if len(codes) == 0:
         res.wells = [Well(r, c) for r in range(rows) for c in range(cols)]
         res.pitch = pitch
-        res.message = "No codes found in this photo."
+        res.message = ("No codes found. Check the photo is in focus and the rack "
+                       "is face-down on the scanner.")
         res.seconds = time.perf_counter() - t0
         return res
 
