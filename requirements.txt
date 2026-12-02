@@ -1,7 +1,6 @@
 customtkinter
-matplotlib
 numpy
 opencv-python
-pandas
+pillow
 tkinterdnd2
-zxing-cpp
+zxing-cpp>=2.2
