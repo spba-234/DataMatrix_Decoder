@@ -9,6 +9,8 @@
 //                             or "ERR <reason>" if the photo could not be taken.
 //      SIZE: QVGA VGA SVGA XGA HD SXGA UXGA FHD QXGA QHD QSXGA (default: largest)
 //      QUALITY: JPEG quality 4..63, lower = better and larger (default 10)
+//   RESET                  -> "OK camera restarted" (re-initialise a stuck camera;
+//                             CAP also does this by itself when frames stop)
 // Any other line the board prints starts with "# " and is only a log message.
 
 #include <Arduino.h>
@@ -34,6 +36,52 @@ static framesize_t maxSize = FRAMESIZE_QSXGA;   // buffers are sized for this
 static framesize_t curSize = FRAMESIZE_QSXGA;
 static int curQuality = DEFAULT_QUALITY;
 static bool cameraOk = false;
+
+// ------------------------------------------------------------------ USB link
+// Arduino's USB serial (HWCDC) decides whether the computer is "connected"
+// from how recently it polled. While it thinks nobody is there, a write()
+// overwrites bytes still queued, which cut photos short right after the port
+// opened, or when the computer paused reading for a moment (>250 ms). So this
+// link only writes while the port counts as connected, only as much as fits
+// without waiting, and otherwise waits itself.
+class UsbLink : public Print {
+public:
+    void begin() {
+        Serial.setTxBufferSize(16384);
+        Serial.begin(115200);         // USB serial: the baud rate is ignored
+        Serial.setTxTimeoutMs(50);
+    }
+    // Text: give up after a short wait if nobody is listening (no app open).
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    size_t write(const uint8_t *buf, size_t len) override {
+        return send(buf, len, 200);
+    }
+    // Photo data: wait as long as the computer keeps reading.
+    bool writeAll(const uint8_t *buf, size_t len) {
+        return send(buf, len, 5000) == len;
+    }
+    int read() { return Serial.available() ? Serial.read() : -1; }
+
+private:
+    size_t send(const uint8_t *buf, size_t len, uint32_t stallMs) {
+        size_t done = 0;
+        uint32_t last = millis();
+        while (done < len) {
+            if (millis() - last > stallMs) break;
+            if (!Serial) { delay(1); continue; }     // not polling right now: wait
+            // Never ask for more than fits right now. A write() that has to wait
+            // can decide mid-way the computer has gone, queue the rest anyway
+            // and report a short write: resending that part duplicated data.
+            int room = Serial.availableForWrite();
+            if (room <= 0) { delay(1); continue; }
+            size_t n = Serial.write(buf + done, min(len - done, min((size_t)room, (size_t)2048)));
+            if (n > 0) { done += n; last = millis(); }
+            else delay(1);
+        }
+        return done;
+    }
+};
+static UsbLink Link;
 
 // ------------------------------------------------------------------ helpers
 static uint32_t crcTable[256];
@@ -65,25 +113,6 @@ static bool parseSize(const String &s, framesize_t &out) {
     return false;
 }
 
-// Write everything, waiting while the computer catches up.
-static bool sendAll(const uint8_t *data, size_t len) {
-    size_t sent = 0;
-    uint32_t lastProgress = millis();
-    while (sent < len) {
-        size_t n = Serial.write(data + sent, min((size_t)4096, len - sent));
-        if (n > 0) {
-            sent += n;
-            lastProgress = millis();
-        } else if (millis() - lastProgress > 5000) {
-            return false;          // nobody is reading
-        } else {
-            delay(1);
-        }
-    }
-    Serial.flush();
-    return true;
-}
-
 static void led(bool on) { digitalWrite(LED_PIN, on ? LOW : HIGH); }
 
 // ------------------------------------------------------------------ camera
@@ -107,7 +136,7 @@ static bool initCamera(framesize_t size) {
     c.grab_mode = CAMERA_GRAB_LATEST;     // always hand back the newest frame
     esp_err_t err = esp_camera_init(&c);
     if (err != ESP_OK) {
-        Serial.printf("# camera init at %s failed: 0x%x\n", sizeName(size), err);
+        Link.printf("# camera init at %s failed: 0x%x\n", sizeName(size), err);
         return false;
     }
     return true;
@@ -119,16 +148,48 @@ static bool initCamera(framesize_t size) {
 // again, and keep that setting until photos get small enough to ease back.
 static int baseQuality = DEFAULT_QUALITY;       // what the computer asked for
 
-static camera_fb_t *grabFresh(int discard) {
+// Does the sensor still answer on its control (SCCB/I2C) bus?
+static bool sensorResponds() {
     sensor_t *s = esp_camera_sensor_get();
+    if (!s) return false;
+    if (s->id.PID != OV5640_PID || !s->get_reg) return true;   // can't check others
+    return s->get_reg(s, 0x300A, 0xFF) == 0x56;                 // chip ID high byte
+}
+
+// Re-initialise the camera driver and sensor, keeping the current settings.
+// Fixes a sensor that has stopped sending frames (the same as a board reset).
+static bool restartCamera(const char *why) {
+    Link.printf("# %s, restarting the camera\n", why);
+    esp_camera_deinit();
+    delay(50);
+    cameraOk = initCamera(maxSize);
+    if (!cameraOk) return false;
+    sensor_t *s = esp_camera_sensor_get();
+    if (curSize != maxSize) s->set_framesize(s, curSize);
+    return true;
+}
+
+static camera_fb_t *grabFresh(int discard) {
     int failures = 0;
+    bool restarted = false;
     while (true) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) {
-            if (++failures > 4 || curQuality >= 40) return nullptr;
+            if (++failures > 6) return nullptr;
+            // No frame: either it was too big for the buffer (dropped), or the
+            // sensor has stopped. A sensor that doesn't answer, or one that keeps
+            // failing after more compression, gets restarted (once per photo).
+            if (!restarted && (!sensorResponds() || failures >= 3)) {
+                restarted = true;
+                if (!restartCamera("camera stopped sending frames")) return nullptr;
+                discard = 3;
+                continue;
+            }
+            if (curQuality >= 40) return nullptr;
             curQuality = min(curQuality + 4, 40);
+            sensor_t *s = esp_camera_sensor_get();
             s->set_quality(s, curQuality);
-            Serial.printf("# frame too large, retrying with JPEG quality %d\n", curQuality);
+            Link.printf("# frame too large, retrying with JPEG quality %d\n", curQuality);
             discard = 1;            // the next frame may still be in the old setting
             continue;
         }
@@ -138,6 +199,7 @@ static camera_fb_t *grabFresh(int discard) {
         size_t limit = (size_t)fb->width * fb->height / 5;
         if (curQuality > baseQuality && fb->len < limit / 2) {
             curQuality = max(baseQuality, curQuality - 2);
+            sensor_t *s = esp_camera_sensor_get();
             s->set_quality(s, curQuality);
         }
         return fb;
@@ -153,7 +215,7 @@ static void discardFrames(int n) {
 
 static void setupCamera() {
     if (!psramFound()) {
-        Serial.println("# no PSRAM found: large photos will not fit");
+        Link.println("# no PSRAM found: large photos will not fit");
     }
     // Try the OV5640's full 5 MP first, then a size every supported sensor can do.
     cameraOk = initCamera(FRAMESIZE_QSXGA);
@@ -163,25 +225,25 @@ static void setupCamera() {
         maxSize = FRAMESIZE_UXGA;
     }
     if (!cameraOk) {
-        Serial.println("# camera not found: check the ribbon cable");
+        Link.println("# camera not found: check the ribbon cable");
         return;
     }
     curSize = maxSize;
     sensor_t *s = esp_camera_sensor_get();
-    Serial.printf("# camera ready: sensor PID 0x%04x, %s\n", s->id.PID, sizeName(curSize));
+    Link.printf("# camera ready: sensor PID 0x%04x, %s\n", s->id.PID, sizeName(curSize));
     discardFrames(5);       // let exposure and white balance settle
 }
 
 // ------------------------------------------------------------------ commands
 static void cmdInfo() {
     sensor_t *s = cameraOk ? esp_camera_sensor_get() : nullptr;
-    Serial.printf("INFO chip=%s rev=%d psram=%u sensor=0x%04x size=%s max=%s quality=%d\n",
+    Link.printf("INFO chip=%s rev=%d psram=%u sensor=0x%04x size=%s max=%s quality=%d\n",
                   ESP.getChipModel(), ESP.getChipRevision(), (unsigned)ESP.getPsramSize(),
                   s ? s->id.PID : 0, sizeName(curSize), sizeName(maxSize), curQuality);
 }
 
 static void cmdCapture(const String &args) {
-    if (!cameraOk) { Serial.println("ERR camera not found"); return; }
+    if (!cameraOk) { Link.println("ERR camera not found"); return; }
 
     // optional "SIZE QUALITY"
     String a = args; a.trim();
@@ -195,10 +257,10 @@ static void cmdCapture(const String &args) {
         framesize_t fs;
         if (parseSize(tok, fs)) want = fs;
         else if (tok.toInt() > 0) quality = constrain(tok.toInt(), 4, 63);
-        else { Serial.printf("ERR unknown option %s\n", tok.c_str()); return; }
+        else { Link.printf("ERR unknown option %s\n", tok.c_str()); return; }
     }
     if (want > maxSize) {
-        Serial.printf("ERR %s is larger than this camera allows (%s)\n",
+        Link.printf("ERR %s is larger than this camera allows (%s)\n",
                       sizeName(want), sizeName(maxSize));
         return;
     }
@@ -216,16 +278,16 @@ static void cmdCapture(const String &args) {
     camera_fb_t *fb = grabFresh(changed ? 3 : 1);   // make sure the photo is taken now
     led(false);
     if (!fb) {
-        Serial.println("ERR capture failed: no frame from the camera (check the ribbon cable)");
+        Link.println("ERR capture failed: no frame from the camera (check the ribbon cable)");
         return;
     }
 
     uint32_t crc = crc32(fb->buf, fb->len);
-    Serial.printf("IMG %u %u %u %08x\n", (unsigned)fb->len, (unsigned)fb->width,
+    Link.printf("IMG %u %u %u %08x\n", (unsigned)fb->len, (unsigned)fb->width,
                   (unsigned)fb->height, (unsigned)crc);
-    bool ok = sendAll(fb->buf, fb->len);
+    bool ok = Link.writeAll(fb->buf, fb->len);
     esp_camera_fb_return(fb);
-    if (ok) Serial.print("\nEND\n");
+    if (ok) Link.print("\nEND\n");
 }
 
 static void handleLine(String line) {
@@ -235,19 +297,22 @@ static void handleLine(String line) {
     String cmd = sp < 0 ? line : line.substring(0, sp);
     String args = sp < 0 ? "" : line.substring(sp + 1);
     cmd.toUpperCase();
-    if (cmd == "PING") Serial.println("PONG");
+    if (cmd == "PING") Link.println("PONG");
     else if (cmd == "INFO") cmdInfo();
     else if (cmd == "CAP") cmdCapture(args);
-    else Serial.printf("ERR unknown command %s\n", cmd.c_str());
+    else if (cmd == "RESET") {
+        if (!cameraOk) setupCamera();
+        else restartCamera("restart requested");
+        Link.println(cameraOk ? "OK camera restarted" : "ERR camera not found");
+    }
+    else Link.printf("ERR unknown command %s\n", cmd.c_str());
 }
 
 // ------------------------------------------------------------------ main
 void setup() {
     pinMode(LED_PIN, OUTPUT);
     led(false);
-    Serial.setTxBufferSize(16384);
-    Serial.begin(115200);       // USB serial: the baud rate is ignored
-    Serial.setTxTimeoutMs(50);
+    Link.begin();
     crcInit();
     delay(200);
     setupCamera();
@@ -255,10 +320,12 @@ void setup() {
 
 void loop() {
     static String line;
-    while (Serial.available()) {
-        char ch = (char)Serial.read();
+    int ch;
+    bool any = false;
+    while ((ch = Link.read()) >= 0) {
+        any = true;
         if (ch == '\n') { handleLine(line); line = ""; }
-        else if (ch != '\r' && line.length() < 80) line += ch;
+        else if (ch != '\r' && line.length() < 80) line += (char)ch;
     }
-    delay(2);
+    if (!any) delay(2);
 }

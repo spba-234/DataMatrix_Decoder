@@ -20,6 +20,9 @@ from serial.tools import list_ports
 ESPRESSIF_VID = 0x303A      # native USB on ESP32-S2/S3/C3/C6
 SIZES = ["QVGA", "VGA", "SVGA", "XGA", "HD", "SXGA", "UXGA", "FHD", "QXGA", "QHD",
          "QSXGA"]
+DEFAULT_QUALITY = 10        # JPEG quality for photos; lower = better, larger
+PREVIEW_SIZE = "XGA"        # 1024×768, same 4:3 view as the full photo, ~10 fps
+PREVIEW_QUALITY = 12
 CAPTURE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
 
 
@@ -48,6 +51,7 @@ class EspCamera:
         self.port = port
         self.log = log or (lambda text: None)
         self.ser = None
+        self.max_size = "QSXGA"     # updated from the board's INFO on open
 
     # ------------------------------------------------------------ connection
     def open(self):
@@ -74,6 +78,10 @@ class EspCamera:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             if self._command("PING", expect="PONG", timeout=1.0, quiet=True):
+                try:
+                    self.max_size = self.info().get("max", self.max_size)
+                except CameraError:
+                    pass
                 return
         self.close()
         raise CameraError(f"{port} opened but the camera firmware did not answer. "
@@ -125,12 +133,12 @@ class EspCamera:
         return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
 
     def capture(self, size=None, quality=None, progress=None, timeout=60):
-        """Take a photo now. Returns (jpeg_bytes, width, height)."""
-        cmd = "CAP"
-        if size:
-            cmd += f" {size.upper()}"
-        if quality:
-            cmd += f" {int(quality)}"
+        """Take a photo now. Returns (jpeg_bytes, width, height).
+        Defaults: the camera's largest size at DEFAULT_QUALITY. Always sent
+        explicitly, because the board keeps the last size used (e.g. preview)."""
+        size = (size or self.max_size).upper()
+        quality = int(quality or DEFAULT_QUALITY)
+        cmd = f"CAP {size} {quality}"
         # up to ~25 s if the board has to retry with more compression
         header = self._command(cmd, expect="IMG ", timeout=40)
         if header is None:
@@ -180,13 +188,23 @@ def capture_to_file(port=None, folder=CAPTURE_DIR, size=None, quality=None,
                 raise
             if log:
                 log(f"{e}, trying again")
+    path = save_photo(data, folder)
+    if log:
+        log(f"Saved {w}×{h} photo, {len(data) // 1024} KB")
+    return path
+
+
+def save_photo(data, folder=CAPTURE_DIR):
+    """Write JPEG bytes to a new time-stamped file in folder; returns the path."""
     os.makedirs(folder, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     path = os.path.join(folder, f"camera_{stamp}.jpg")
+    n = 2
+    while os.path.exists(path):         # two photos in the same second
+        path = os.path.join(folder, f"camera_{stamp}_{n}.jpg")
+        n += 1
     with open(path, "wb") as f:
         f.write(data)
-    if log:
-        log(f"Saved {w}×{h} photo, {len(data) // 1024} KB")
     return path
 
 

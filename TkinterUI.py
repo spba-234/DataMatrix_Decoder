@@ -211,6 +211,7 @@ class App:
         root.bind("<Control-f>", lambda e: self.find_entry.focus_set())
         root.bind("<Control-s>", lambda e: self.export_current())
         root.bind("<Control-t>", lambda e: self.take_photo())
+        root.bind("<Control-l>", lambda e: self.open_preview())
         if HAS_DND:
             root.drop_target_register(DND_FILES)
             root.dnd_bind("<<Drop>>", self.on_drop)
@@ -252,11 +253,19 @@ class App:
             w.bind("<Leave>", lambda e: self.drop.configure(border_color=BORDER))
 
         # USB camera (ESP32 + OV5640, firmware/esp32_camera)
-        self.cam_btn = ctk.CTkButton(sb, text="📷  Take photo  ·  Ctrl+T", height=36,
+        cam_row = ctk.CTkFrame(sb, fg_color="transparent")
+        cam_row.pack(fill="x", padx=18, pady=(6, 0))
+        cam_row.grid_columnconfigure((0, 1), weight=1, uniform="cam")
+        self.cam_btn = ctk.CTkButton(cam_row, text="📷 Take photo", height=36,
                                      font=self.f, fg_color=PANEL_2, hover_color=BORDER,
                                      text_color=TEXT, command=self.take_photo)
-        self.cam_btn.pack(fill="x", padx=18, pady=(6, 0))
-        self.cam_text = ctk.CTkLabel(sb, text="USB camera: press to take a photo",
+        self.cam_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        ctk.CTkButton(cam_row, text="👁 Live preview", height=36, font=self.f,
+                      fg_color=PANEL_2, hover_color=BORDER, text_color=TEXT,
+                      command=self.open_preview).grid(row=0, column=1, sticky="ew",
+                                                      padx=(4, 0))
+        self.preview = None
+        self.cam_text = ctk.CTkLabel(sb, text="USB camera  ·  Ctrl+T photo, Ctrl+L preview",
                                      font=self.f_small, text_color=MUTED, anchor="w",
                                      justify="left", wraplength=270)
         self.cam_text.pack(fill="x", padx=18)
@@ -498,11 +507,41 @@ class App:
 
     def take_photo(self):
         """Take a photo with the USB camera, then scan it like a dropped file."""
+        if self.preview is not None and self.preview.alive():
+            self.preview.take_photo()       # the preview owns the serial port
+            return
         if str(self.cam_btn.cget("state")) == "disabled":
             return      # already taking one
         self.cam_btn.configure(state="disabled")
         self.cam_text.configure(text="Connecting to camera…", text_color=MUTED)
         threading.Thread(target=self._capture_work, daemon=True).start()
+
+    def open_preview(self):
+        """Live camera view for aiming and focusing; its photos get scanned."""
+        if self.preview is not None and self.preview.alive():
+            self.preview.lift()
+            self.preview.focus_force()
+            return
+        if str(self.cam_btn.cget("state")) == "disabled":
+            self.cam_text.configure(text="Wait for the current photo to finish")
+            return
+        try:
+            from camera_preview import PreviewWindow
+        except ImportError as e:
+            self.cam_text.configure(text=f"Camera support missing ({e.name}). "
+                                    "Run: pip install -r requirements.txt",
+                                    text_color="#e8a33d")
+            return
+
+        def photo_taken(path):
+            self.cam_text.configure(text=f"Saved {os.path.basename(path)}",
+                                    text_color=MUTED)
+            self.add_paths([path])
+
+        def status(text):
+            self.cam_text.configure(text=text, text_color="#e8a33d")
+        self.preview = PreviewWindow(self.root, on_photo=photo_taken,
+                                     on_status=status, font=FONT)
 
     def _capture_work(self):
         """Background thread: never touches widgets, only posts events."""

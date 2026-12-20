@@ -54,7 +54,7 @@ Flash the firmware once (needs [PlatformIO](https://platformio.org): `pip instal
 cd firmware/esp32_camera
 pio run -t upload
 ```
-Then press **Take photo** (Ctrl+T) in the app. The photo is saved in `captures/` and scanned like a dropped file. From the command line:
+Then press **Live preview** (Ctrl+L) to aim the camera and focus the lens: the sharpness score peaks when the codes are sharp. Press **Take photo** (Space in the preview, Ctrl+T in the main window). The photo is saved in `captures/` and scanned like a dropped file. From the command line:
 ```
 python esp_camera.py --decode      # take a photo, decode it and write the CSV
 python esp_camera.py --info        # check the board and camera
