@@ -45,3 +45,22 @@ Use **Copy** to paste straight into Excel, or **Export all…** to save one CSV 
 3. Each unread well is checked for a code-like patch, so a tube whose code couldn't be read is reported as **No read** instead of **Empty**.
 4. Only the No-read wells are retried. Each one is cropped and run through a series of clean-ups: contrast, thresholds, dot-joining and upscaling. Each well and each photo has a time limit.
 5. The results are checked for duplicate codes and for codes in an unusual format.
+
+## USB camera (ESP32-S3 + OV5640)
+An ESP32-S3 board with an OV5640 camera (XIAO ESP32-S3 Sense style, 24-pin ribbon) can take the rack photo and send it straight to the app over USB-C.
+
+Flash the firmware once (needs [PlatformIO](https://platformio.org): `pip install platformio`):
+```
+cd firmware/esp32_camera
+pio run -t upload
+```
+Then press **Take photo** (Ctrl+T) in the app. The photo is saved in `captures/` and scanned like a dropped file. From the command line:
+```
+python esp_camera.py --decode      # take a photo, decode it and write the CSV
+python esp_camera.py --info        # check the board and camera
+```
+The port is found automatically; set `ESP_CAMERA_PORT=/dev/ttyACM0` (or pass `--port`) to choose one. On Linux your user must be in the `dialout` group to open the port.
+
+The lens is manual focus: turn it until the codes are sharp at your scanning distance. The ESP32-C3, C6 and H2 have no camera interface, so this needs an ESP32-S3 (or the original ESP32); camera pins are in `firmware/esp32_camera/src/camera_pins.h`.
+
+Protocol (text commands, one per line): `PING` → `PONG`; `INFO`; `CAP [SIZE] [QUALITY]` → `IMG <bytes> <width> <height> <crc32>`, the JPEG bytes, then `END`.

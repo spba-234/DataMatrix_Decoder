@@ -4,3 +4,4 @@ opencv-python
 pillow
 tkinterdnd2
 zxing-cpp>=2.3
+pyserial

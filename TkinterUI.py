@@ -210,6 +210,7 @@ class App:
         root.bind("<Control-o>", lambda e: self.browse())
         root.bind("<Control-f>", lambda e: self.find_entry.focus_set())
         root.bind("<Control-s>", lambda e: self.export_current())
+        root.bind("<Control-t>", lambda e: self.take_photo())
         if HAS_DND:
             root.drop_target_register(DND_FILES)
             root.dnd_bind("<<Drop>>", self.on_drop)
@@ -249,6 +250,16 @@ class App:
             w.bind("<Button-1>", lambda e: self.browse())
             w.bind("<Enter>", lambda e: self.drop.configure(border_color=ACCENT))
             w.bind("<Leave>", lambda e: self.drop.configure(border_color=BORDER))
+
+        # USB camera (ESP32 + OV5640, firmware/esp32_camera)
+        self.cam_btn = ctk.CTkButton(sb, text="📷  Take photo  ·  Ctrl+T", height=36,
+                                     font=self.f, fg_color=PANEL_2, hover_color=BORDER,
+                                     text_color=TEXT, command=self.take_photo)
+        self.cam_btn.pack(fill="x", padx=18, pady=(6, 0))
+        self.cam_text = ctk.CTkLabel(sb, text="USB camera: press to take a photo",
+                                     font=self.f_small, text_color=MUTED, anchor="w",
+                                     justify="left", wraplength=270)
+        self.cam_text.pack(fill="x", padx=18)
 
         # settings
         self._section(sb, "Rack format")
@@ -485,6 +496,37 @@ class App:
         if paths:
             self.add_paths(paths)
 
+    def take_photo(self):
+        """Take a photo with the USB camera, then scan it like a dropped file."""
+        if str(self.cam_btn.cget("state")) == "disabled":
+            return      # already taking one
+        self.cam_btn.configure(state="disabled")
+        self.cam_text.configure(text="Connecting to camera…", text_color=MUTED)
+        threading.Thread(target=self._capture_work, daemon=True).start()
+
+    def _capture_work(self):
+        """Background thread: never touches widgets, only posts events."""
+        try:
+            import esp_camera
+        except ImportError as e:
+            self.events.put(("cam_done", None, f"Camera support missing ({e.name}). "
+                             "Run: pip install -r requirements.txt"))
+            return
+        last = [-1]
+
+        def prog(frac):
+            pct = int(frac * 100)
+            if pct // 5 != last[0]:
+                last[0] = pct // 5
+                self.events.put(("cam", f"Receiving photo… {pct}%"))
+        try:
+            self.events.put(("cam", "Taking photo…"))
+            path = esp_camera.capture_to_file(progress=prog,
+                                              log=lambda t: self.events.put(("cam", t)))
+            self.events.put(("cam_done", path, None))
+        except Exception as e:
+            self.events.put(("cam_done", None, f"Camera: {e}"))
+
     def on_drop(self, event):
         self.add_paths(self.root.tk.splitlist(event.data))
 
@@ -615,6 +657,17 @@ class App:
                         self.show(it)
                     elif state == "error":
                         self.prog_text.configure(text=f"{it.name}: {it.error}")
+                elif kind == "cam":
+                    self.cam_text.configure(text=ev[1], text_color=MUTED)
+                elif kind == "cam_done":
+                    path, err = ev[1], ev[2]
+                    self.cam_btn.configure(state="normal")
+                    if err:
+                        self.cam_text.configure(text=err, text_color="#e8a33d")
+                    else:
+                        self.cam_text.configure(
+                            text=f"Saved {os.path.basename(path)}", text_color=MUTED)
+                        self.add_paths([path])
                 elif kind == "finished":
                     if self.pending and not self.cancel_flag.is_set():
                         self.start_worker([])   # photos added at the last moment
