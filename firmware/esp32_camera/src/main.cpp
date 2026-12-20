@@ -113,6 +113,37 @@ static bool initCamera(framesize_t size) {
     return true;
 }
 
+// Take a photo that starts after this call. A very detailed or noisy (dark)
+// scene can make the JPEG bigger than the driver's frame buffer: the driver
+// then drops the frame and returns nothing. In that case compress more and try
+// again, and keep that setting until photos get small enough to ease back.
+static int baseQuality = DEFAULT_QUALITY;       // what the computer asked for
+
+static camera_fb_t *grabFresh(int discard) {
+    sensor_t *s = esp_camera_sensor_get();
+    int failures = 0;
+    while (true) {
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) {
+            if (++failures > 4 || curQuality >= 40) return nullptr;
+            curQuality = min(curQuality + 4, 40);
+            s->set_quality(s, curQuality);
+            Serial.printf("# frame too large, retrying with JPEG quality %d\n", curQuality);
+            discard = 1;            // the next frame may still be in the old setting
+            continue;
+        }
+        if (discard > 0) { discard--; esp_camera_fb_return(fb); continue; }
+
+        // Plenty of room left: step back towards the quality that was asked for.
+        size_t limit = (size_t)fb->width * fb->height / 5;
+        if (curQuality > baseQuality && fb->len < limit / 2) {
+            curQuality = max(baseQuality, curQuality - 2);
+            s->set_quality(s, curQuality);
+        }
+        return fb;
+    }
+}
+
 static void discardFrames(int n) {
     for (int i = 0; i < n; i++) {
         camera_fb_t *fb = esp_camera_fb_get();
@@ -155,7 +186,7 @@ static void cmdCapture(const String &args) {
     // optional "SIZE QUALITY"
     String a = args; a.trim();
     framesize_t want = curSize;
-    int quality = curQuality;
+    int quality = -1;
     while (a.length()) {
         int sp = a.indexOf(' ');
         String tok = sp < 0 ? a : a.substring(0, sp);
@@ -174,13 +205,20 @@ static void cmdCapture(const String &args) {
     sensor_t *s = esp_camera_sensor_get();
     bool changed = false;
     if (want != curSize) { s->set_framesize(s, want); curSize = want; changed = true; }
-    if (quality != curQuality) { s->set_quality(s, quality); curQuality = quality; changed = true; }
-    discardFrames(changed ? 3 : 1);     // make sure the photo is taken now
+    if (quality > 0 && quality != baseQuality) {
+        baseQuality = quality;
+        if (quality != curQuality) {
+            s->set_quality(s, quality); curQuality = quality; changed = true;
+        }
+    }
 
     led(true);
-    camera_fb_t *fb = esp_camera_fb_get();
+    camera_fb_t *fb = grabFresh(changed ? 3 : 1);   // make sure the photo is taken now
     led(false);
-    if (!fb) { Serial.println("ERR capture failed"); return; }
+    if (!fb) {
+        Serial.println("ERR capture failed: no frame from the camera (check the ribbon cable)");
+        return;
+    }
 
     uint32_t crc = crc32(fb->buf, fb->len);
     Serial.printf("IMG %u %u %u %08x\n", (unsigned)fb->len, (unsigned)fb->width,

@@ -27,6 +27,10 @@ class CameraError(Exception):
     pass
 
 
+class TransferStalled(CameraError):
+    """The photo started arriving but stopped; trying again usually works."""
+
+
 def find_ports():
     """Serial ports that look like an ESP32 board, most likely first."""
     ports = list(list_ports.comports())
@@ -127,7 +131,8 @@ class EspCamera:
             cmd += f" {size.upper()}"
         if quality:
             cmd += f" {int(quality)}"
-        header = self._command(cmd, expect="IMG ", timeout=15)
+        # up to ~25 s if the board has to retry with more compression
+        header = self._command(cmd, expect="IMG ", timeout=40)
         if header is None:
             raise CameraError("The camera did not answer")
         try:
@@ -138,11 +143,15 @@ class EspCamera:
 
         data = bytearray()
         deadline = time.monotonic() + timeout
+        last_data = time.monotonic()
         while len(data) < n:
-            if time.monotonic() > deadline:
-                raise CameraError(f"Photo transfer timed out ({len(data)} of {n} bytes)")
+            now = time.monotonic()
+            if now > deadline or now - last_data > 5:
+                raise TransferStalled(
+                    f"Photo transfer stopped ({len(data)} of {n} bytes)")
             chunk = self.ser.read(min(65536, n - len(data)))
             if chunk:
+                last_data = time.monotonic()
                 data += chunk
                 if progress:
                     progress(len(data) / n)
@@ -161,8 +170,16 @@ class EspCamera:
 def capture_to_file(port=None, folder=CAPTURE_DIR, size=None, quality=None,
                     progress=None, log=None):
     """Take one photo and save it in folder. Returns the file path."""
-    with EspCamera(port, log=log) as cam:
-        data, w, h = cam.capture(size=size, quality=quality, progress=progress)
+    for attempt in (1, 2):
+        try:
+            with EspCamera(port, log=log) as cam:
+                data, w, h = cam.capture(size=size, quality=quality, progress=progress)
+            break
+        except TransferStalled as e:
+            if attempt == 2:
+                raise
+            if log:
+                log(f"{e}, trying again")
     os.makedirs(folder, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     path = os.path.join(folder, f"camera_{stamp}.jpg")
