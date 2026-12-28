@@ -192,6 +192,10 @@ class App:
         self.pending = []
         self.tiles = {}
         self.photo_ctk = None
+        # CTkLabel does not really drop its image on configure(image=None): Tk
+        # keeps the deleted name and the next configure crashes. Swap this in.
+        blank = Image.new("RGBA", (1, 1))
+        self.no_photo = ctk.CTkImage(light_image=blank, dark_image=blank, size=(1, 1))
         self._resize_job = None
 
         self.f_title = ctk.CTkFont(FONT, 22, "bold")
@@ -643,7 +647,7 @@ class App:
             for v in self.chips.values():
                 v.configure(text="–")
             self._build_tiles(self._layout_key())
-            self.photo_label.configure(image=None, text="Scan a photo to see "
+            self.photo_label.configure(image=self.no_photo, text="Scan a photo to see "
                                        "the detected codes")
             self.photo_ctk = None
             self.table.delete("1.0", "end")
