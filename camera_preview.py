@@ -28,18 +28,36 @@ ACCENT_HOVER = "#3d74dc"
 GOOD = "#2fa25a"
 WARN = "#e8a33d"
 
-VIEW_W, VIEW_H = 768, 576       # full view, 4:3
-ZOOM_SRC = 160                  # centre square of the preview frame...
-ZOOM_OUT = 320                  # ...shown this big (2×)
+VIEW_W, VIEW_H = 1024, 768      # full view, 4:3
+ZOOM_SRC = 384                  # centre square of the full-resolution frame...
+ZOOM_OUT = 384                  # ...shown pixel for pixel (1:1)
+
+
+# Focus is measured in the centre and towards the four corners (as fractions
+# of the frame: centre x, centre y, box size). The score is the blurriest of
+# them, so turning the lens for the best score sharpens the whole rack, not
+# just the middle.
+FOCUS_BOXES = [(0.5, 0.5, 0.2), (0.3, 0.3, 0.16), (0.7, 0.3, 0.16),
+               (0.3, 0.7, 0.16), (0.7, 0.7, 0.16)]
+
+
+def _box(w, h, fx, fy, fs):
+    s = int(fs * w)
+    x0, y0 = int(fx * w - s / 2), int(fy * h - s / 2)
+    return x0, y0, x0 + s, y0 + s
 
 
 def sharpness(gray):
-    """Focus score: variance of the Laplacian over the middle of the frame.
-    A light blur first so sensor noise in dim light doesn't look 'sharp'."""
+    """Focus scores: variance of the Laplacian in each FOCUS_BOXES area, after
+    a light blur so sensor noise in dim light doesn't look 'sharp'.
+    Returns (score, per-box scores); score is the lowest."""
     h, w = gray.shape
-    roi = gray[h // 4: 3 * h // 4, w // 4: 3 * w // 4]
-    roi = cv.GaussianBlur(roi, (3, 3), 0)
-    return float(cv.Laplacian(roi, cv.CV_64F).var())
+    scores = []
+    for fx, fy, fs in FOCUS_BOXES:
+        x0, y0, x1, y1 = _box(w, h, fx, fy, fs)
+        roi = cv.GaussianBlur(gray[max(0, y0):y1, max(0, x0):x1], (3, 3), 0)
+        scores.append(float(cv.Laplacian(roi, cv.CV_64F).var()) if roi.size else 0.0)
+    return min(scores), scores
 
 
 class PreviewWindow(ctk.CTkToplevel):
@@ -76,7 +94,7 @@ class PreviewWindow(ctk.CTkToplevel):
 
         side = ctk.CTkFrame(body, fg_color=PANEL, corner_radius=12)
         side.grid(row=0, column=1, sticky="n", padx=(14, 0))
-        ctk.CTkLabel(side, text="CENTRE ZOOM (2×)", font=fs, text_color=MUTED,
+        ctk.CTkLabel(side, text="CENTRE ZOOM (1:1, FULL RES)", font=fs, text_color=MUTED,
                      anchor="w").pack(fill="x", padx=14, pady=(12, 4))
         self.zoom = tk.Label(side, bg="#000000", width=ZOOM_OUT, height=ZOOM_OUT)
         self.zoom.pack(padx=14)
@@ -90,7 +108,7 @@ class PreviewWindow(ctk.CTkToplevel):
                                       fg_color=PANEL_2)
         self.bar.pack(fill="x", padx=14, pady=(2, 2))
         self.bar.set(0)
-        self.best_lbl = ctk.CTkLabel(side, text="Turn the lens slowly; the score "
+        self.best_lbl = ctk.CTkLabel(side, text="Turn the lens slowly; the score (the blurriest box) "
                                      "peaks when the codes are sharp.",
                                      font=fs, text_color=MUTED, anchor="w",
                                      justify="left", wraplength=ZOOM_OUT)
@@ -152,17 +170,18 @@ class PreviewWindow(ctk.CTkToplevel):
                         continue
                     data, _, _ = cam.capture(size=esp_camera.PREVIEW_SIZE,
                                              quality=esp_camera.PREVIEW_QUALITY,
+                                             fast=True,
                                              timeout=10)
                     img = cv.imdecode(np.frombuffer(data, np.uint8), cv.IMREAD_COLOR)
                     if img is None:
                         continue
-                    score = sharpness(cv.cvtColor(img, cv.COLOR_BGR2GRAY))
+                    score, boxes = sharpness(cv.cvtColor(img, cv.COLOR_BGR2GRAY))
                     frames += 1
                     dt = time.monotonic() - t0
                     if dt >= 1.0:
                         fps, frames, t0 = frames / dt, 0, time.monotonic()
                     with self.lock:
-                        self.latest = (img, score, fps)
+                        self.latest = (img, score, fps, boxes)
         except Exception as e:
             if not self.stop_flag.is_set():
                 self.msgs.put(("error", str(e)))
@@ -170,8 +189,8 @@ class PreviewWindow(ctk.CTkToplevel):
     def _full_photo(self, cam):
         try:
             t = time.monotonic()
-            data, w, h = cam.capture(timeout=60)
-            path = esp_camera.save_photo(data)
+            data, ext, w, h = cam.photo()
+            path = esp_camera.save_photo(data, ext=ext)
             self.msgs.put(("photo", path,
                            f"Saved {w}×{h} photo ({len(data) // 1024} KB, "
                            f"{time.monotonic() - t:.1f} s): scanning it now"))
@@ -210,14 +229,19 @@ class PreviewWindow(ctk.CTkToplevel):
             self._show(*latest)
         self.after(40, self._poll)
 
-    def _show(self, img, score, fps):
+    def _show(self, img, score, fps, boxes):
         h, w = img.shape[:2]
         rgb = cv.cvtColor(img, cv.COLOR_BGR2RGB)
 
-        # full view with the box the sharpness score is measured in
+        # full view with the areas focus is measured in; the blurriest is orange
         view = cv.resize(rgb, (VIEW_W, VIEW_H), interpolation=cv.INTER_AREA)
-        cv.rectangle(view, (VIEW_W // 4, VIEW_H // 4), (3 * VIEW_W // 4, 3 * VIEW_H // 4),
-                     (79, 140, 255), 1)
+        worst = int(np.argmin(boxes))
+        for i, (fx, fy, fs) in enumerate(FOCUS_BOXES):
+            x0, y0, x1, y1 = _box(VIEW_W, VIEW_H, fx, fy, fs)
+            col = (232, 163, 61) if i == worst else (79, 140, 255)
+            cv.rectangle(view, (x0, y0), (x1, y1), col, 2 if i == worst else 1)
+            cv.putText(view, f"{boxes[i]:.0f}", (x0 + 4, y0 + 16),
+                       cv.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv.LINE_AA)
         zx, zy = VIEW_W // 2, VIEW_H // 2
         zs = ZOOM_SRC * VIEW_W // w // 2
         cv.rectangle(view, (zx - zs, zy - zs), (zx + zs, zy + zs), (255, 255, 255), 1)
@@ -226,7 +250,8 @@ class PreviewWindow(ctk.CTkToplevel):
 
         cx, cy, r = w // 2, h // 2, ZOOM_SRC // 2
         crop = rgb[cy - r: cy + r, cx - r: cx + r]
-        crop = cv.resize(crop, (ZOOM_OUT, ZOOM_OUT), interpolation=cv.INTER_NEAREST)
+        if crop.shape[0] != ZOOM_OUT:
+            crop = cv.resize(crop, (ZOOM_OUT, ZOOM_OUT), interpolation=cv.INTER_NEAREST)
         self._tk_zoom = ImageTk.PhotoImage(Image.fromarray(crop))
         self.zoom.configure(image=self._tk_zoom)
 
@@ -242,4 +267,5 @@ class PreviewWindow(ctk.CTkToplevel):
         self.best_lbl.configure(
             text=f"Best so far {self.best:.0f}  ·  {fps:.1f} fps\n"
                  + ("In focus: close to the best seen" if near else
-                    "Turn the lens slowly; the score peaks when the codes are sharp."))
+                    "Turn the lens slowly; the score is the blurriest of the 5 boxes "
+                    "(orange), so it peaks when the whole rack is sharp."))

@@ -264,7 +264,13 @@ class App:
                       fg_color=PANEL_2, hover_color=BORDER, text_color=TEXT,
                       command=self.open_preview).grid(row=0, column=1, sticky="ew",
                                                       padx=(4, 0))
+        ctk.CTkButton(cam_row, text="🏷 Side barcode (rack ID)", height=32, font=self.f,
+                      fg_color=PANEL_2, hover_color=BORDER, text_color=TEXT,
+                      command=self.open_side).grid(row=1, column=0, columnspan=2,
+                                                   sticky="ew", pady=(6, 0))
         self.preview = None
+        self.side = None
+        self.side_rack_id = None
         self.cam_text = ctk.CTkLabel(sb, text="USB camera  ·  Ctrl+T photo, Ctrl+L preview",
                                      font=self.f_small, text_color=MUTED, anchor="w",
                                      justify="left", wraplength=270)
@@ -536,12 +542,35 @@ class App:
         def photo_taken(path):
             self.cam_text.configure(text=f"Saved {os.path.basename(path)}",
                                     text_color=MUTED)
-            self.add_paths([path])
+            self.add_paths([path], show_when_done=True)
 
         def status(text):
             self.cam_text.configure(text=text, text_color="#e8a33d")
         self.preview = PreviewWindow(self.root, on_photo=photo_taken,
                                      on_status=status, font=FONT)
+
+    def open_side(self):
+        """Side camera: reads the rack's side barcode by itself whenever a tray
+        is put in. Its rack ID names the camera photos taken while it's in."""
+        if self.side is not None and self.side.alive():
+            self.side.lift()
+            return
+        try:
+            from side_scanner import SideWindow
+        except ImportError as e:
+            self.cam_text.configure(text=f"Side scanner missing ({e.name})",
+                                    text_color="#e8a33d")
+            return
+
+        def tray(rack_id):
+            self.side_rack_id = rack_id
+            if rack_id:
+                self.cam_text.configure(text=f"Tray in: rack {rack_id}", text_color=MUTED)
+
+        def camera(serial):
+            self.settings["side_camera"] = serial
+        self.side = SideWindow(self.root, serial=self.settings.get("side_camera"),
+                               on_tray=tray, on_camera=camera, font=FONT)
 
     def _capture_work(self):
         """Background thread: never touches widgets, only posts events."""
@@ -569,7 +598,9 @@ class App:
     def on_drop(self, event):
         self.add_paths(self.root.tk.splitlist(event.data))
 
-    def add_paths(self, paths):
+    def add_paths(self, paths, show_when_done=False):
+        """Queue photos for scanning. show_when_done: open each one's result as
+        soon as it is scanned (camera photos), even if another photo is on screen."""
         files = []
         for p in paths:
             if os.path.isdir(p):
@@ -584,6 +615,9 @@ class App:
         known = {it.path for it in self.items}
         new = [ScanItem(p) for p in files if p not in known]
         for it in new:
+            it.show_when_done = show_when_done
+            # camera photo: remember the tray the side camera saw at that moment
+            it.rack_hint = self.side_rack_id if show_when_done else None
             self.items.append(it)
             self._add_row(it)
         self.start_worker(new)
@@ -689,9 +723,13 @@ class App:
                 elif kind == "state":
                     _, it, state = ev
                     it.state = state
+                    if state == "done" and it.result is not None and \
+                            not it.result.rack_id and getattr(it, "rack_hint", None):
+                        it.result.rack_id = it.rack_hint
                     self._update_row(it)
                     if state == "done" and (self.current is None or
                                             self.current is it or
+                                            getattr(it, "show_when_done", False) or
                                             self.current.result is None):
                         self.show(it)
                     elif state == "error":
@@ -706,7 +744,7 @@ class App:
                     else:
                         self.cam_text.configure(
                             text=f"Saved {os.path.basename(path)}", text_color=MUTED)
-                        self.add_paths([path])
+                        self.add_paths([path], show_when_done=True)
                 elif kind == "finished":
                     if self.pending and not self.cancel_flag.is_set():
                         self.start_worker([])   # photos added at the last moment
@@ -890,10 +928,15 @@ class App:
 
     # ============================================================ settings
     def on_close(self):
-        save_settings({"layout": self._layout_key(),
-                       "orientation": self.orient_var.get(),
-                       "speed": self.speed_var.get(),
-                       "csv": self.csv_var.get()})
+        data = {"layout": self._layout_key(),
+                "orientation": self.orient_var.get(),
+                "speed": self.speed_var.get(),
+                "csv": self.csv_var.get()}
+        if self.settings.get("side_camera"):
+            data["side_camera"] = self.settings["side_camera"]
+        save_settings(data)
+        if self.side is not None and self.side.alive():
+            self.side.close()
         self.cancel_flag.set()
         self.root.destroy()
 

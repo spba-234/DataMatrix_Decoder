@@ -9,6 +9,13 @@
 //                             or "ERR <reason>" if the photo could not be taken.
 //      SIZE: QVGA VGA SVGA XGA HD SXGA UXGA FHD QXGA QHD QSXGA (default: largest)
 //      QUALITY: JPEG quality 4..63, lower = better and larger (default 10)
+//      FAST: live preview. Sends the newest frame already in the buffer instead
+//            of waiting for a fresh one (about twice the frame rate).
+//   RAW                    -> "RAW <bytes> <width> <height> <crc32 hex> GRAY\n"
+//                             followed by <bytes> of uncompressed 8-bit greyscale
+//                             pixels (row by row, width*height), then "\nEND\n".
+//                             Full resolution, no JPEG compression: for photos.
+//                             The preview goes back to JPEG afterwards.
 //   RESET                  -> "OK camera restarted" (re-initialise a stuck camera;
 //                             CAP also does this by itself when frames stop)
 // Any other line the board prints starts with "# " and is only a log message.
@@ -116,7 +123,8 @@ static bool parseSize(const String &s, framesize_t &out) {
 static void led(bool on) { digitalWrite(LED_PIN, on ? LOW : HIGH); }
 
 // ------------------------------------------------------------------ camera
-static bool initCamera(framesize_t size) {
+static bool initCamera(framesize_t size, pixformat_t format = PIXFORMAT_JPEG,
+                       int fbCount = 2) {
     camera_config_t c = {};
     c.ledc_channel = LEDC_CHANNEL_0;
     c.ledc_timer = LEDC_TIMER_0;
@@ -128,12 +136,13 @@ static bool initCamera(framesize_t size) {
     c.pin_sccb_sda = SIOD_GPIO_NUM;  c.pin_sccb_scl = SIOC_GPIO_NUM;
     c.pin_pwdn = PWDN_GPIO_NUM;  c.pin_reset = RESET_GPIO_NUM;
     c.xclk_freq_hz = 20000000;
-    c.pixel_format = PIXFORMAT_JPEG;
+    c.pixel_format = format;
     c.frame_size = size;
     c.jpeg_quality = curQuality;
-    c.fb_count = 2;
+    c.fb_count = fbCount;
     c.fb_location = CAMERA_FB_IN_PSRAM;
-    c.grab_mode = CAMERA_GRAB_LATEST;     // always hand back the newest frame
+    // always hand back the newest frame (needs 2 buffers; with 1, wait for it)
+    c.grab_mode = fbCount > 1 ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
     esp_err_t err = esp_camera_init(&c);
     if (err != ESP_OK) {
         Link.printf("# camera init at %s failed: 0x%x\n", sizeName(size), err);
@@ -249,6 +258,7 @@ static void cmdCapture(const String &args) {
     String a = args; a.trim();
     framesize_t want = curSize;
     int quality = -1;
+    bool fast = false;
     while (a.length()) {
         int sp = a.indexOf(' ');
         String tok = sp < 0 ? a : a.substring(0, sp);
@@ -256,6 +266,7 @@ static void cmdCapture(const String &args) {
         a.trim();
         framesize_t fs;
         if (parseSize(tok, fs)) want = fs;
+        else if (tok.equalsIgnoreCase("FAST")) fast = true;
         else if (tok.toInt() > 0) quality = constrain(tok.toInt(), 4, 63);
         else { Link.printf("ERR unknown option %s\n", tok.c_str()); return; }
     }
@@ -275,7 +286,10 @@ static void cmdCapture(const String &args) {
     }
 
     led(true);
-    camera_fb_t *fb = grabFresh(changed ? 3 : 1);   // make sure the photo is taken now
+    // A photo waits for a frame started after the command (discard 1); the
+    // preview takes whatever frame is newest. After a setting change, frames
+    // still in the old setting are always dropped.
+    camera_fb_t *fb = grabFresh(changed ? 3 : (fast ? 0 : 1));
     led(false);
     if (!fb) {
         Link.println("ERR capture failed: no frame from the camera (check the ribbon cable)");
@@ -290,6 +304,53 @@ static void cmdCapture(const String &args) {
     if (ok) Link.print("\nEND\n");
 }
 
+// Back to the normal JPEG setup after a raw photo, at the size/quality in use.
+static void restoreJpeg() {
+    esp_camera_deinit();
+    delay(50);
+    cameraOk = initCamera(maxSize);
+    if (!cameraOk) return;
+    sensor_t *s = esp_camera_sensor_get();
+    if (curSize != maxSize) s->set_framesize(s, curSize);
+    s->set_quality(s, curQuality);
+    discardFrames(3);
+}
+
+// Full-resolution photo with no compression at all. A 5 MP colour frame
+// (2 bytes a pixel, ~10 MB) does not fit in the 8 MB PSRAM; greyscale
+// (1 byte a pixel, ~5 MB) does, and Data Matrix codes need nothing more.
+static void cmdRaw() {
+    if (!cameraOk) { Link.println("ERR camera not found"); return; }
+    led(true);
+    esp_camera_deinit();
+    delay(50);
+    if (!initCamera(maxSize, PIXFORMAT_GRAYSCALE, 1)) {
+        led(false);
+        restoreJpeg();
+        Link.println("ERR raw photos are not supported by this camera");
+        return;
+    }
+    // The sensor starts from its defaults: let exposure and white balance settle.
+    camera_fb_t *fb = nullptr;
+    for (int i = 0; i < 8; i++) {
+        fb = esp_camera_fb_get();
+        if (i < 7 && fb) { esp_camera_fb_return(fb); fb = nullptr; }
+    }
+    led(false);
+    if (!fb) {
+        restoreJpeg();
+        Link.println("ERR raw capture failed: no frame from the camera");
+        return;
+    }
+    uint32_t crc = crc32(fb->buf, fb->len);
+    Link.printf("RAW %u %u %u %08x GRAY\n", (unsigned)fb->len, (unsigned)fb->width,
+                (unsigned)fb->height, (unsigned)crc);
+    bool ok = Link.writeAll(fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+    if (ok) Link.print("\nEND\n");
+    restoreJpeg();
+}
+
 static void handleLine(String line) {
     line.trim();
     if (!line.length()) return;
@@ -300,6 +361,7 @@ static void handleLine(String line) {
     if (cmd == "PING") Link.println("PONG");
     else if (cmd == "INFO") cmdInfo();
     else if (cmd == "CAP") cmdCapture(args);
+    else if (cmd == "RAW") cmdRaw();
     else if (cmd == "RESET") {
         if (!cameraOk) setupCamera();
         else restartCamera("restart requested");

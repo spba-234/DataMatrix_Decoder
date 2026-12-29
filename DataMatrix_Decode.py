@@ -158,7 +158,8 @@ def _sharpen(g, amount=1.5, sigma=2.0):
 def _full_pass(gray):
     """
     Whole-photo passes, both polarities. The plain pass catches most codes;
-    sharpened / denoised / upscaled passes rescue soft focus and smudges.
+    sharpened / denoised / upscaled / deblurred passes rescue soft focus and
+    smudges.
     All are cheap (tens of ms each). Returns list of (cx, cy, text, quad).
     """
     found = []
@@ -180,6 +181,9 @@ def _full_pass(gray):
     up = cv.resize(sharp, None, fx=1.5, fy=1.5, interpolation=cv.INTER_CUBIC) \
         if max(gray.shape) < 3000 else None
     passes = [(gray, 1.0, {}), (sharp, 1.0, {"try_denoise": True})]
+    # deblurred passes: rescue codes a soft lens smeared, mostly at the edges
+    for sigma in (2.5, 4.0):
+        passes.append((_deblur(gray, sigma, 8), 1.0, {}))
     if up is not None:
         passes.append((up, 1.5, {"try_denoise": True}))
     for img, scale, opts in passes:
@@ -414,6 +418,18 @@ def _code_score(gray, cx, cy, pitch):
     return float((e > 0).mean()) * float(roi.std())
 
 
+def _deblur(g, sigma, iters=10):
+    """Richardson-Lucy deconvolution for a Gaussian blur: recovers detail that
+    a soft lens or slight defocus smeared (worst at the edges of a wide-angle
+    photo), which plain sharpening can't."""
+    img = g.astype(np.float32) / 255.0 + 1e-3
+    est = img.copy()
+    for _ in range(iters):
+        conv = cv.GaussianBlur(est, (0, 0), sigma)
+        est *= cv.GaussianBlur(img / (conv + 1e-6), (0, 0), sigma)
+    return np.clip(est * 255.0, 0, 255).astype(np.uint8)
+
+
 def _variants(roi):
     """Image clean-ups to try on a hard well, cheapest / most likely first."""
     """Yields (image, scale) pairs; scale maps back to the crop's pixels."""
@@ -421,6 +437,8 @@ def _variants(roi):
     yield up, 2
     yield _sharpen(up, 1.5, 3), 2
     yield _sharpen(up, 3.0, 4), 2        # out-of-focus scans
+    yield _deblur(up, 2.0), 2             # soft lens / edge-of-frame blur
+    yield _deblur(up, 3.5), 2
     clahe = cv.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(up)
     yield clahe, 2
     _, otsu = cv.threshold(cv.GaussianBlur(clahe, (3, 3), 0), 0, 255,
